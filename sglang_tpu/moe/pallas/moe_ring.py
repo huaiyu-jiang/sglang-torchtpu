@@ -14,25 +14,40 @@ For a small token batch (each touched local expert gets only a few rows), the
 time goes to reading each touched expert's weights from HBM, not to the matmuls.
 gmm_v2 reads them one tile at a time. This kernel:
 
-  * keeps `slots` expert-sized buffers in VMEM and always has the next
-    `slots - 1` experts' weights being copied in while it computes the current
-    one, so the copies overlap each other and the compute;
-  * reads each touched expert once and runs it only on the rows routed to it,
-    in tiles of 8, 16 or 32 rows depending on how many rows the expert has;
+  * keeps `slots + 1` expert-sized buffers in VMEM and always has the next
+    `slots - 1` experts' weights being copied in while it computes, so the
+    copies overlap each other and the compute;
+  * reads each touched expert once and runs it on all T rows: an fp8 row tile
+    of the MXU holds 32 rows, so a dense pass costs little more than a
+    gathered one and needs no per-expert row list, gather or scatter. Each
+    row's output is weighted by its routing weight to that expert, which is
+    0 for rows not routed to it;
+  * pipelines the expert loop by one stage (gate/up of expert i next to down
+    of expert i - 1) so the MXU weight pushes of one overlap the vector work of
+    the other;
   * adds each expert's weighted output into an f32 [T, H] buffer that stays in
     VMEM, so nothing goes back to HBM between the two matmuls.
 
-Before the kernel, XLA groups the (token, expert) pairs by expert and counts
-the rows per expert (`_route`).
+Routing needs no XLA ops: the kernel lists the hit experts itself from the
+top-k ids in SMEM, after starting the copies of token 0's first experts
+(which are hit for sure).
+
+The dense pass's vector work grows with T, so above _DENSE_MAX_TOKENS tokens
+(or when its deeper ring does not fit VMEM) moe_ring runs the gathered-row
+kernel instead: XLA groups the (token, expert) pairs by expert (`_route`) and
+the kernel runs each expert only on its own rows, gathered into row tiles of
+8, 16 or 32.
 
 Each (token, expert) output is bit-identical to gmm_v2's: the same input
 quantization (per row, per 512 columns), bf16 partial sums and clamped SiLU.
-Only the final f32 sum runs in expert order rather than top-k order.
+Only the final f32 sum runs in expert order rather than top-k order (and a
+token routed twice to one expert gets the sum of its two weights once).
 """
 
 import functools
 import math
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -48,25 +63,66 @@ from sglang_tpu.moe.pallas.moe_tp_decode.kernel import (
 )
 
 _FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
-# Ring depth: slots - 1 experts in flight while one computes.
+# Weights copied ahead: slots - 1 experts in flight while the kernel computes;
+# the dense kernel's ring holds slots + 1 (the expert in gate/up and the one in
+# down), the gathered-row kernel's slots.
 _SLOTS = 4
 # DMAs per expert's w1 / w2 (split along their leading weight dim).
 _W1_CHUNKS = 2
 _W2_CHUNKS = 1
-# Row-tile sizes. The kernel runs one expert on a fixed-size batch of rows (a
-# "row tile"): it gathers the rows routed to that expert into a small buffer and
-# runs both matmuls on it. The buffer shape must be static, so the size is picked
-# from this list by how many rows the expert has:
+# Up to this many tokens the kernel runs every hit expert on all T rows (the
+# dense kernel); above it the vector work of the dense pass, which grows with T,
+# costs more than gathering each expert's rows (the gathered-row kernel). Timed
+# crossover on tpu7x (E 288, H 4096, n 256, top-8): dense 1.12x at T = 96,
+# 0.88x at T = 128.
+_DENSE_MAX_TOKENS = 96
+# Row-tile sizes of the gathered-row kernel. It runs one expert on a fixed-size
+# batch of rows (a "row tile"): it gathers the rows routed to that expert into a
+# small buffer and runs both matmuls on it. The buffer shape must be static, so
+# the size is picked from this list by how many rows the expert has:
 #   1-8 rows: one 8-row tile; 9-16 rows: one 16-row tile;
 #   more: ceil(rows / 32) tiles of 32 rows.
 # A tile's unused rows repeat its last real row and are not added to the output.
-# Small tiles matter because a small batch gives most experts only a few rows, so a
-# single large tile would mostly compute padding; the largest size bounds the
-# gather buffers' VMEM. The kernel has one loop per size.
 _TILE_ROWS = (8, 16, 32)
 
 
-def _vmem_need(
+def _dense_vmem_need(
+    tokens: int, hidden: int, n: int, slots: int, info: pltpu.TpuInfo
+) -> int:
+    """VMEM bytes of every buffer the dense kernel holds, padded to Mosaic
+    tiles.
+
+    Args:
+      tokens: T, rows of x.
+      hidden: H, model width.
+      n: expert width on this rank (w1 is [H, 2n], w2 is [n, H]).
+      slots: slots - 1 experts are copied ahead; the ring holds slots + 1.
+      info: the TPU's lane and sublane counts.
+    """
+    b = functools.partial(tiled_bytes, info=info)
+    nq = hidden // _Q_BLOCK
+    lanes = info.num_lanes
+    ring = (slots + 1) * (
+        b((hidden, 2 * n), jnp.float8_e4m3fn)  # w1
+        + b((n, hidden), jnp.float8_e4m3fn)  # w2
+        + b((1, 2 * n), jnp.float32)  # w1 scale
+        + b((1, hidden), jnp.float32)  # w2 scale
+    )
+    rows = (
+        2 * b((tokens, hidden), jnp.bfloat16)  # x in, out
+        + b((tokens, hidden), jnp.float8_e4m3fn)  # quantized x
+        + b((tokens, hidden), jnp.float32)  # accumulator
+        + b((nq, tokens, lanes), jnp.float32)  # x block scales
+        + b((tokens, n), jnp.bfloat16)  # first expert's gate/up output
+        + 2 * b((tokens, lanes), jnp.float32)  # ids and weights for the vector unit
+        # what Mosaic keeps of one expert's dense down output and its weighted
+        # form between the MXU and the accumulator
+        + 2 * b((tokens, hidden), jnp.float32)
+    )
+    return ring + rows
+
+
+def _rows_vmem_need(
     tokens: int,
     hidden: int,
     n: int,
@@ -74,7 +130,8 @@ def _vmem_need(
     tile_rows: tuple[int, ...],
     info: pltpu.TpuInfo,
 ) -> int:
-    """VMEM bytes of every buffer the kernel holds, padded to Mosaic tiles.
+    """VMEM bytes of every buffer the gathered-row kernel holds, padded to
+    Mosaic tiles.
 
     Args:
       tokens: T, rows of x.
@@ -103,6 +160,36 @@ def _vmem_need(
     return ring + rows
 
 
+def _fits(need: int, info: pltpu.TpuInfo) -> bool:
+    """moe_tp_decode's rule: VMEM_HEADROOM times the planned bytes must stay
+    within VMEM_FRACTION of the capacity."""
+    return int(need * VMEM_HEADROOM) <= int(info.vmem_capacity_bytes * VMEM_FRACTION)
+
+
+def _dense(tokens: int, hidden: int, n: int, slots: int, info: pltpu.TpuInfo) -> bool:
+    """Whether moe_ring runs the dense kernel: up to _DENSE_MAX_TOKENS tokens,
+    if its VMEM plan fits (its ring holds one expert more than the gathered-row
+    kernel's, which wide experts may not leave room for)."""
+    return tokens <= _DENSE_MAX_TOKENS and _fits(
+        _dense_vmem_need(tokens, hidden, n, slots, info), info
+    )
+
+
+def _vmem_need(
+    tokens: int,
+    hidden: int,
+    n: int,
+    slots: int,
+    tile_rows: tuple[int, ...],
+    info: pltpu.TpuInfo,
+) -> int:
+    """VMEM bytes of every buffer the kernel moe_ring runs for these shapes
+    holds (see _dense)."""
+    if _dense(tokens, hidden, n, slots, info):
+        return _dense_vmem_need(tokens, hidden, n, slots, info)
+    return _rows_vmem_need(tokens, hidden, n, slots, tile_rows, info)
+
+
 def _vmem_limit(
     tokens: int,
     hidden: int,
@@ -114,10 +201,10 @@ def _vmem_limit(
     """The kernel's VMEM limit in bytes, by moe_tp_decode's rule: VMEM_HEADROOM
     times the planned bytes, or None when that passes VMEM_FRACTION of the
     capacity."""
-    limit = int(_vmem_need(tokens, hidden, n, slots, tile_rows, info) * VMEM_HEADROOM)
-    if limit > int(info.vmem_capacity_bytes * VMEM_FRACTION):
+    need = _vmem_need(tokens, hidden, n, slots, tile_rows, info)
+    if not _fits(need, info):
         return None
-    return min(limit, info.vmem_capacity_bytes)
+    return min(int(need * VMEM_HEADROOM), info.vmem_capacity_bytes)
 
 
 def fit_moe_ring(
@@ -232,7 +319,7 @@ def _gate_up(
     *,
     limit: float | None,
 ) -> jax.Array:
-    """First matmul of one expert on one row tile, then the activation.
+    """First matmul of one expert on the rows, then the activation.
 
     Computes x @ w1 the way gmm_v2 does, so the result is bit-identical. The H
     input columns are split into blocks of _Q_BLOCK (512). Each block's fp8 x
@@ -242,7 +329,7 @@ def _gate_up(
     silu(min(gate, limit)) * clip(up, -limit, limit).
 
     Args:
-      xq: f32 [M, H]. The tile's rows, already quantized to fp8 values.
+      xq: fp8 [M, H]. The rows, already quantized.
       xs: H / 512 arrays, f32 [M, lanes]. Each row's scale for each block,
         repeated across one lane group.
       w_ref: VMEM fp8 [H, 2n]. The expert's gate/up weights.
@@ -279,12 +366,15 @@ def _gate_up(
 
 
 def _down(mid: jax.Array, w_ref: jax.Array, s_row: jax.Array) -> jax.Array:
-    """Second matmul of one expert on one row tile: mid @ w2.
+    """Second matmul of one expert on a block of rows: mid @ w2.
 
     gmm_v2 quantizes a matmul's input to fp8 with one scale per row per 512
     columns (its lhs_quant_block_size). Here each row gets a single scale over
     all n columns, which is the same thing only while n <= 512. fit_moe_ring
-    refuses wider experts, so this is never called with n > 512.
+    refuses wider experts, so this is never called with n > 512. gmm_v2 also
+    adds + 0 at the end (turning -0.0 into +0.0); both kernels only add this
+    result, times a weight, into a +0-initialised f32 accumulator, where -0.0
+    and +0.0 add the same, so that add is left out.
 
     Args:
       mid: bf16 [M, n]. Output of _gate_up.
@@ -303,11 +393,230 @@ def _down(mid: jax.Array, w_ref: jax.Array, s_row: jax.Array) -> jax.Array:
         (((1,), (0,)), ((), ())),
         preferred_element_type=jnp.float32,
     ).astype(jnp.bfloat16)
-    y = (part.astype(sdt) * scale.astype(sdt) * s_row.astype(sdt)).astype(jnp.bfloat16)
-    return jnp.zeros_like(y) + y
+    return (part.astype(sdt) * scale.astype(sdt) * s_row.astype(sdt)).astype(
+        jnp.bfloat16
+    )
 
 
-def _kernel(
+def _dense_kernel(
+    ids_ref: jax.Array,  # SMEM int32 [T, k]. Expert of each (token, top-k slot) pair.
+    idv_ref: jax.Array,  # VMEM int32 [T, k]. The same ids, for the vector unit.
+    wtv_ref: jax.Array,  # VMEM f32 [T, k]. Routing weight of each pair.
+    x_ref: jax.Array,  # VMEM bf16 [T, H]. Input rows.
+    w1_hbm: jax.Array,  # HBM fp8 [E, H, 2n]. Gate/up weights.
+    s1_hbm: jax.Array,  # HBM f32 [E, 1, 1, 2n]. Their per-column scales.
+    w2_hbm: jax.Array,  # HBM fp8 [E, n, H]. Down weights.
+    s2_hbm: jax.Array,  # HBM f32 [E, 1, 1, H]. Their per-column scales.
+    o_ref: jax.Array,  # VMEM [T, H], x's dtype. Output rows.
+    w1_buf: jax.Array,  # VMEM fp8 [slots + 1, H, 2n]. Ring: w1 of the experts in flight.
+    s1_buf: jax.Array,  # VMEM f32 [slots + 1, 1, 2n]. Ring: their w1 scales.
+    w2_buf: jax.Array,  # VMEM fp8 [slots + 1, n, H]. Ring: their w2.
+    s2_buf: jax.Array,  # VMEM f32 [slots + 1, 1, H]. Ring: their w2 scales.
+    sems: jax.Array,  # DMA semaphores [slots + 1, w1_chunks + w2_chunks + 2], one per copy.
+    xq_ref: jax.Array,  # VMEM fp8 [T, H]. x quantized to fp8.
+    xs_ref: jax.Array,  # VMEM f32 [nq, T, lanes]. x's scale per row per block.
+    acc_ref: jax.Array,  # VMEM f32 [T, H]. Sum of weight * expert output.
+    mid_ref: jax.Array,  # VMEM bf16 [T, n]. Gate/up output of the first hit expert.
+    hit_ref: jax.Array,  # SMEM int32 [E + 1]. 1 if an expert has a pair (E: out of range).
+    active_ref: jax.Array,  # SMEM int32 [E + 1]. Ids of the hit experts in ring order.
+    *,
+    limit: float | None,  # SiLU clamp limit, or None.
+    slots: int,  # slots - 1 experts copied ahead; the ring holds slots + 1.
+    w1_chunks: int,  # DMAs per expert's w1.
+    w2_chunks: int,  # DMAs per expert's w2.
+):
+    """Dense kernel body (see _dense for when it runs). In the shapes: T
+    tokens, k experts per token, E experts, H model width, n expert width,
+    nq = H / 512 quantization blocks.
+
+    Every hit expert runs on all T rows (an fp8 row tile of the MXU holds 32
+    rows, so this costs little more than a gathered tile); each row's output
+    is weighted by its routing weight to that expert, 0 for rows not routed to
+    it. So nothing is gathered or scattered and no pair list is built.
+
+    Ring order: token 0's first slots - 1 distinct experts (hit for sure: their
+    copies start before anything else), then the other hit experts by id.
+    The ring has slots + 1 buffers and keeps slots - 1 experts' copies in
+    flight. The loop is software-pipelined by one stage: pass i runs gate/up
+    of expert i and down of expert i - 1, two independent chains the
+    scheduler interleaves (one's MXU weight pushes with the other's vector
+    work), so expert i - 1's buffer is still in use during pass i.
+    """
+    t, h = x_ref.shape
+    k = ids_ref.shape[1]
+    num_experts, _, two_n = w1_hbm.shape
+    n = two_n // 2
+    nq = h // _Q_BLOCK
+    lanes = xs_ref.shape[-1]
+    h1 = h // w1_chunks
+    n2 = n // w2_chunks
+    ring = slots + 1
+    pre_max = min(slots - 1, k)
+
+    def weight_copies(e: jax.Array, slot: int | jax.Array) -> list:
+        """The DMAs that copy expert e's weights and scales from HBM into ring
+        slot `slot`: w1 in w1_chunks pieces, its scale, w2 in w2_chunks pieces,
+        its scale. Each has its own semaphore."""
+        out = []
+        for c in range(w1_chunks):
+            out.append(
+                pltpu.make_async_copy(
+                    w1_hbm.at[e, pl.ds(c * h1, h1), :],
+                    w1_buf.at[slot, pl.ds(c * h1, h1), :],
+                    sems.at[slot, c],
+                )
+            )
+        out.append(
+            pltpu.make_async_copy(
+                s1_hbm.at[e, 0], s1_buf.at[slot], sems.at[slot, w1_chunks]
+            )
+        )
+        for c in range(w2_chunks):
+            out.append(
+                pltpu.make_async_copy(
+                    w2_hbm.at[e, pl.ds(c * n2, n2), :],
+                    w2_buf.at[slot, pl.ds(c * n2, n2), :],
+                    sems.at[slot, w1_chunks + 1 + c],
+                )
+            )
+        out.append(
+            pltpu.make_async_copy(
+                s2_hbm.at[e, 0],
+                s2_buf.at[slot],
+                sems.at[slot, w1_chunks + 1 + w2_chunks],
+            )
+        )
+        return out
+
+    def valid(e):
+        return (e >= 0) & (e < num_experts)
+
+    # 1. Token 0's first distinct valid experts: start their copies now.
+    npre = jnp.int32(0)
+    seen = []  # (id, started) of token 0's earlier slots
+    for j in range(k):
+        e = ids_ref[0, j]
+        ok = valid(e) & (npre < pre_max)
+        for pe, started in seen:
+            ok = ok & ~(started & (pe == e))
+
+        @pl.when(ok)
+        def _(e=e, s=npre):
+            active_ref[s] = e
+            for cp in weight_copies(e, s):
+                cp.start()
+
+        seen.append((e, ok))
+        npre = npre + ok.astype(jnp.int32)
+    # The m-th started expert (m < npre), as scalars for the pass over experts.
+    firsts = [active_ref[m] for m in range(pre_max)]
+
+    # x quantized once, as gmm_v2 quantizes each lhs block (bf16 scale and
+    # inverse, no clip), while the first experts' weights are in flight. Rows
+    # with no valid pair get 0 input and scale: every expert runs on every
+    # row, so this keeps their output exactly 0 even where x is inf or nan
+    # (rows never mix, so other rows are unaffected either way).
+    idv = idv_ref[...]
+    live = jnp.any((idv >= 0) & (idv < num_experts), axis=1, keepdims=True)
+    for b in range(nq):
+        blk = x_ref[:, b * _Q_BLOCK : (b + 1) * _Q_BLOCK]
+        scale = jnp.max(jnp.abs(blk), axis=1, keepdims=True) / _FP8_MAX
+        scale = jnp.where(live, scale, 0)
+        inv = jnp.where(scale == 0, 0, 1 / scale)
+        xq_ref[:, b * _Q_BLOCK : (b + 1) * _Q_BLOCK] = jnp.where(
+            live, blk * inv, 0
+        ).astype(jnp.float8_e4m3fn)
+        xs_ref[b] = jnp.broadcast_to(scale.astype(jnp.float32), (t, lanes))
+    acc_ref[...] = jnp.zeros_like(acc_ref)
+
+    # Hit experts: mark, then list them by id after token 0's.
+    def zero(e, c):
+        hit_ref[e] = jnp.int32(0)
+        return c
+
+    jax.lax.fori_loop(0, num_experts + 1, zero, 0, unroll=8)
+
+    def mark(tt, c):
+        for j in range(k):
+            e = ids_ref[tt, j]
+            hit_ref[jnp.where(valid(e), e, num_experts)] = jnp.int32(1)
+        return c
+
+    jax.lax.fori_loop(0, t, mark, 0)
+
+    def scan(e, nu):
+        started = jnp.bool_(False)
+        for m, pe in enumerate(firsts):
+            started = started | ((m < npre) & (pe == e))
+        active_ref[nu] = e
+        return nu + ((hit_ref[e] > 0) & ~started).astype(jnp.int32)
+
+    n_u = jax.lax.fori_loop(0, num_experts, scan, npre, unroll=8)
+
+    for s in range(slots - 1):
+
+        @pl.when((s >= npre) & (s < n_u))
+        def _(s=s):
+            for cp in weight_copies(active_ref[s], s):
+                cp.start()
+
+    def start_ahead(i):
+        """Starts the copies of hit expert i + slots - 1, if there is one."""
+
+        @pl.when(i + slots - 1 < n_u)
+        def _():
+            nxt = i + slots - 1
+            for cp in weight_copies(active_ref[nxt], nxt % ring):
+                cp.start()
+
+    def wait(i):
+        for cp in weight_copies(active_ref[i], i % ring):
+            cp.wait()
+
+    def gate_up(i):
+        b = i % ring
+        return _gate_up(
+            xq_ref[...],
+            [xs_ref[q] for q in range(nq)],
+            w1_buf.at[b],
+            s1_buf[b],
+            limit=limit,
+        )
+
+    def down(i, hmid):
+        """Down of hit expert i, added into acc_ref with each row's routing
+        weight to it."""
+        b = i % ring
+        e = active_ref[i]
+        coef = jnp.sum(
+            jnp.where(idv_ref[...] == e, wtv_ref[...], 0.0), axis=1, keepdims=True
+        )
+        y = _down(hmid, w2_buf.at[b], s2_buf[b]).astype(jnp.float32)
+        acc_ref[...] += y * coef
+
+    @pl.when(n_u > 0)
+    def _():
+        start_ahead(0)
+        wait(0)
+        mid_ref[...] = gate_up(0)
+
+    def body(i, hmid):
+        start_ahead(i)
+        wait(i)
+        nxt = gate_up(i)
+        down(i - 1, hmid)
+        return nxt
+
+    last = jax.lax.fori_loop(1, n_u, body, mid_ref[...])
+
+    @pl.when(n_u > 0)
+    def _():
+        down(n_u - 1, last)
+
+    o_ref[...] = acc_ref[...].astype(o_ref.dtype)
+
+
+def _rows_kernel(
     counts_ref: jax.Array,  # SMEM int32 [E]. Rows routed to each expert.
     offsets_ref: jax.Array,  # SMEM int32 [E]. Each expert's first pair in the list.
     tok_ref: jax.Array,  # SMEM int32 [T * k]. Token of each pair, grouped by expert.
@@ -337,9 +646,9 @@ def _kernel(
     w2_chunks: int,  # DMAs per expert's w2.
     tile_rows: tuple[int, ...],  # Row-tile sizes, see _TILE_ROWS.
 ):
-    """Kernel body. In the shapes: T tokens, k experts per token, E experts, H
-    model width, n expert width, nq = H / 512 quantization blocks, R =
-    max(tile_rows)."""
+    """Gathered-row kernel body (when the dense one does not run). In the
+    shapes: T tokens, k experts per token, E experts, H model width, n expert
+    width, nq = H / 512 quantization blocks, R = max(tile_rows)."""
     t, h = x_ref.shape
     num_experts, _, two_n = w1_hbm.shape
     n = two_n // 2
@@ -504,10 +813,11 @@ def moe_ring(
       w2: fp8 [E, n, H]. Down weights.
       w2_scale: f32 [E, 1, 1, H]. Their per-column scales.
       clamp_limit: SiLU clamp limit, or None.
-      slots: weight ring depth; slots - 1 experts are copied ahead.
+      slots: slots - 1 experts are copied ahead.
       w1_chunks: DMAs per expert's w1 (split along H).
       w2_chunks: DMAs per expert's w2 (split along n).
-      tile_rows: row-tile sizes, see _TILE_ROWS.
+      tile_rows: row-tile sizes of the gathered-row kernel (see _dense and
+        _TILE_ROWS).
 
     Returns:
       [T, H], x's dtype.
@@ -519,9 +829,6 @@ def moe_ring(
     assert slots >= 2 and hidden % w1_chunks == 0 and n % w2_chunks == 0
     assert list(tile_rows) == sorted(set(tile_rows)) and min(tile_rows) >= 1
     info = pltpu.get_tpu_info()
-    counts, offsets, tok, wt, active, ends = _route(
-        topk_ids, topk_weights, num_experts, tuple(tile_rows)
-    )
     s1 = w1_scale.astype(jnp.float32)
     s2 = w2_scale.astype(jnp.float32)
     nq = hidden // _Q_BLOCK
@@ -529,39 +836,83 @@ def moe_ring(
     limit = _vmem_limit(tokens, hidden, n, slots, tile_rows, info)
     assert limit is not None, "moe_ring does not fit VMEM; check fit_moe_ring first"
     nsem = w1_chunks + w2_chunks + 2
-    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    if not _dense(tokens, hidden, n, slots, info):
+        counts, offsets, tok, wt, active, ends = _route(
+            topk_ids, topk_weights, num_experts, tuple(tile_rows)
+        )
+        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+        return pl.pallas_call(
+            functools.partial(
+                _rows_kernel,
+                limit=clamp_limit,
+                slots=slots,
+                w1_chunks=w1_chunks,
+                w2_chunks=w2_chunks,
+                tile_rows=tuple(tile_rows),
+            ),
+            out_shape=jax.ShapeDtypeStruct((tokens, hidden), x.dtype),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=5,
+                in_specs=[smem, vmem, hbm, hbm, hbm, hbm],
+                out_specs=vmem,
+                scratch_shapes=[
+                    pltpu.VMEM((slots, hidden, two_n), jnp.float8_e4m3fn),
+                    pltpu.VMEM((slots, 1, two_n), jnp.float32),
+                    pltpu.VMEM((slots, n, hidden), jnp.float8_e4m3fn),
+                    pltpu.VMEM((slots, 1, hidden), jnp.float32),
+                    pltpu.SemaphoreType.DMA((slots, nsem)),
+                    pltpu.VMEM((tokens, hidden), jnp.float32),
+                    pltpu.VMEM((nq, tokens, lanes), jnp.float32),
+                    pltpu.VMEM((tokens, hidden), jnp.float32),
+                    pltpu.VMEM((max(tile_rows), hidden), jnp.float32),
+                    pltpu.VMEM((nq, max(tile_rows), lanes), jnp.float32),
+                ],
+            ),
+            compiler_params=pltpu.CompilerParams(vmem_limit_bytes=limit),
+            name=f"moe_ring_{tokens}x{k}_{num_experts}x{hidden}x{two_n}_s{slots}",
+        )(counts, offsets, tok, active, ends, wt, x, w1, s1, w2, s2)
+    ids = topk_ids.astype(jnp.int32)
     return pl.pallas_call(
         functools.partial(
-            _kernel,
+            _dense_kernel,
             limit=clamp_limit,
             slots=slots,
             w1_chunks=w1_chunks,
             w2_chunks=w2_chunks,
-            tile_rows=tuple(tile_rows),
         ),
         out_shape=jax.ShapeDtypeStruct((tokens, hidden), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
-            in_specs=[smem, vmem, hbm, hbm, hbm, hbm],
+            num_scalar_prefetch=1,
+            in_specs=[vmem, vmem, vmem, hbm, hbm, hbm, hbm],
             out_specs=vmem,
             scratch_shapes=[
-                pltpu.VMEM((slots, hidden, two_n), jnp.float8_e4m3fn),
-                pltpu.VMEM((slots, 1, two_n), jnp.float32),
-                pltpu.VMEM((slots, n, hidden), jnp.float8_e4m3fn),
-                pltpu.VMEM((slots, 1, hidden), jnp.float32),
-                pltpu.SemaphoreType.DMA((slots, nsem)),
-                pltpu.VMEM((tokens, hidden), jnp.float32),
+                pltpu.VMEM((slots + 1, hidden, two_n), jnp.float8_e4m3fn),
+                pltpu.VMEM((slots + 1, 1, two_n), jnp.float32),
+                pltpu.VMEM((slots + 1, n, hidden), jnp.float8_e4m3fn),
+                pltpu.VMEM((slots + 1, 1, hidden), jnp.float32),
+                pltpu.SemaphoreType.DMA((slots + 1, nsem)),
+                pltpu.VMEM((tokens, hidden), jnp.float8_e4m3fn),
                 pltpu.VMEM((nq, tokens, lanes), jnp.float32),
                 pltpu.VMEM((tokens, hidden), jnp.float32),
-                pltpu.VMEM((max(tile_rows), hidden), jnp.float32),
-                pltpu.VMEM((nq, max(tile_rows), lanes), jnp.float32),
+                pltpu.VMEM((tokens, n), jnp.bfloat16),
+                pltpu.SMEM((num_experts + 1,), jnp.int32),
+                pltpu.SMEM((num_experts + 1,), jnp.int32),
             ],
         ),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=limit),
         name=f"moe_ring_{tokens}x{k}_{num_experts}x{hidden}x{two_n}_s{slots}",
-    )(counts, offsets, tok, active, ends, wt, x, w1, s1, w2, s2)
+    )(
+        ids,
+        ids,
+        topk_weights.astype(jnp.float32),
+        x,
+        w1,
+        s1,
+        w2,
+        s2,
+    )
 
 
 # Cost model: TensorCore cycles of one call on tpu7x, for this kernel
@@ -585,6 +936,15 @@ _VMEM_TO_HBM_LATENCY = 594
 _SMEM_BYTES_PER_CYCLE = 32
 _VMEM_TO_SMEM_LATENCY = 578
 _HBM_TO_SMEM_LATENCY = 722
+
+
+class _Tpu7xInfo(NamedTuple):
+    """The pltpu.TpuInfo fields _dense reads, for tpu7x: the cost model must
+    decide without a TPU at hand (unit tests run it on CPU hosts)."""
+
+    num_lanes: int = 128
+    num_sublanes: int = 8
+    vmem_capacity_bytes: int = 64 << 20
 
 
 def _vmem_tiles(num_bytes: int) -> int:
@@ -625,9 +985,11 @@ def _ring_cycles(
     n: int,
 ) -> float:
     """Cycles of one moe_ring call in which experts_with_rows[c] experts have c
-    rows each.
+    rows each: the dense kernel's (when _dense picks it), else the gathered-row
+    kernel's.
 
-    The cycle counts below were read from the compiled kernel: its schedule (the
+    The gathered-row kernel's cycle counts below were read from the compiled
+    kernel (the dense one's the same way, see there): its schedule (the
     LLO dump) has one bundle of instructions per cycle, so the cycles of one
     pass of a loop are its bundles. They were read for 7 weight shapes (96 to
     288 experts, hidden 2048 to 8192, width 128 to 512), 2 to 256 tokens and
@@ -641,6 +1003,41 @@ def _ring_cycles(
     weight_bytes = 3 * hidden * n  # one expert: w1 [H, 2n] + w2 [n, H], fp8
     weight_tiles = _vmem_tiles(weight_bytes)
     row_blocks = hidden // _ROW_BLOCK_COLUMNS  # in one row of x
+    copy = weight_bytes / _HBM_BYTES_PER_CYCLE
+    experts_hit = sum(experts_with_rows[1:])
+    output = (  # the kernel casts the output, then XLA copies it to HBM
+        171
+        + 0.72 * x_tiles
+        + _VMEM_TO_HBM_LATENCY
+        + 2 * tokens * hidden / _HBM_BYTES_PER_CYCLE
+    )
+    if _dense(tokens, hidden, n, _SLOTS, _Tpu7xInfo()):
+        # The dense kernel. Before it XLA copies the ids into SMEM (one
+        # 128-word row per token) and the ids, weights and x into VMEM, the
+        # copies overlapping. One pass of its loop (gate/up of one expert next
+        # to down of the previous one) was read from the LLO of the compiled
+        # kernel at 18 shapes (T 2 to 96, hidden 2048 to 8192, width 128 to
+        # 512) and fitted, within 15%: 439 cycles (the copy issue and wait
+        # included), plus 0.51 per VMEM tile of the expert's weights (their
+        # MXU pushes), plus 1.06 per f32 vreg of the dense epilogues, which per
+        # 8 rows are H / 512 x 2n / 128 for gate/up and H / 128 for down.
+        # Timed, a pass takes 1.25 times that (stalls the schedule does not
+        # show; 128 experts, H 2048, n 256, T 64, top-16, the one timed shape
+        # where the passes and not the copies set the time).
+        # The copies stream back to back from the kernel's start (token 0's
+        # experts' copies start before the routing scan, which they hide),
+        # an expert costs the longer of its copy and its pass, and the last
+        # expert's pass follows its copy. Checked against timed kernels
+        # (GLM-5.3-Flash shapes, 8 layers per call, production-like routing):
+        # T = 8 / 16 / 32 / 64 / 72 model 45 / 41 / 65 / 105 / 113 us at
+        # 2 GHz, kernel 45 / 41 / 65 / 105 / 114 us.
+        inputs = _HBM_TO_SMEM_LATENCY + 4 * tokens * 128 / _SMEM_BYTES_PER_CYCLE
+        epilogue_vregs = (hidden // _Q_BLOCK) * (2 * n // 128) + hidden // 128
+        run = 1.25 * (
+            439 + 0.51 * weight_tiles + 1.06 * pl.cdiv(tokens, 8) * epilogue_vregs
+        )
+        last = min(1.0, experts_hit) * (_HBM_TO_VMEM_LATENCY + run)
+        return inputs + experts_hit * max(run, copy) + last + output
 
     # XLA before the kernel. _route and the op calls around it: 4003 cycles,
     # plus 10.2 per VMEM tile of the experts x experts compare that orders the
@@ -668,8 +1065,6 @@ def _ring_cycles(
     # One expert's weights. The copies in flight share the bandwidth, so in the
     # loop an expert costs the longer of its copy and its row tiles; the first
     # expert's copy also pays the latency, less the prologue it overlaps.
-    copy = weight_bytes / _HBM_BYTES_PER_CYCLE
-    experts_hit = sum(experts_with_rows[1:])
     first_copy = min(1.0, experts_hit) * max(
         0.0, _HBM_TO_VMEM_LATENCY + copy - prologue
     )
@@ -696,14 +1091,7 @@ def _ring_cycles(
         if rows == _TILE_ROWS[-1]:
             run += tile_loop
         experts += count * max(run, copy)
-    # Kernel epilogue: 171 cycles plus 0.72 per tile of x to cast the output,
-    # then XLA copies it to HBM.
-    output = (
-        171
-        + 0.72 * x_tiles
-        + _VMEM_TO_HBM_LATENCY
-        + 2 * tokens * hidden / _HBM_BYTES_PER_CYCLE
-    )
+    # Kernel epilogue (output above): 171 cycles plus 0.72 per tile of x.
     return max(route, scales) + smem + prologue + first_copy + experts + output
 
 

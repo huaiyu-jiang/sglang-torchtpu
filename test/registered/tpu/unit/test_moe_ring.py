@@ -73,16 +73,16 @@ class TestMoeRingCostModel(CustomTestCase):
         # calls on one tpu7x TensorCore, routing spread over all experts. The
         # model is not fitted to them; this checks it stays near them.
         timed = (
-            (288, 4096, 256, 2, 8, 42200, 88700),
-            (288, 4096, 256, 64, 8, 455100, 862800),
-            (288, 4096, 256, 256, 8, 626700, 1184500),
-            (288, 4096, 256, 16, 16, 313400, 650800),
-            (288, 4096, 256, 256, 16, 862000, 1241600),
-            (288, 4096, 512, 16, 8, 383900, 546700),
-            (288, 4096, 128, 256, 8, 501900, 1076300),
-            (128, 2048, 256, 64, 16, 208000, 421800),
-            (96, 8192, 128, 8, 8, 100400, 188900),
-            (96, 8192, 256, 64, 16, 361200, 647900),
+            (288, 4096, 256, 2, 8, 37200, 88700),
+            (288, 4096, 256, 64, 8, 455000, 862800),
+            (288, 4096, 256, 256, 8, 627700, 1184500),
+            (288, 4096, 256, 16, 16, 310300, 650800),
+            (288, 4096, 256, 256, 16, 807200, 1241600),
+            (288, 4096, 512, 16, 8, 381400, 546700),
+            (288, 4096, 128, 256, 8, 513900, 1076300),
+            (128, 2048, 256, 64, 16, 148700, 421800),
+            (96, 8192, 128, 8, 8, 100800, 188900),
+            (96, 8192, 256, 64, 16, 379100, 647900),
         )
         for experts, hidden, n, tokens, topk, ring, gmm in timed:
             with self.subTest(
@@ -121,6 +121,17 @@ class TestMoeRingCostModel(CustomTestCase):
                         continue  # beyond the dumped sizes; _route's compare dominates
                     with self.subTest(tokens=tokens, hidden=hidden, n=n, topk=topk):
                         self.assertTrue(prefers_ring(tokens, topk, EXPERTS, hidden, n))
+
+    def test_dense_kernel_up_to_96_tokens(self):
+        from sglang_tpu.moe.pallas.moe_ring import _SLOTS, _dense, _Tpu7xInfo
+
+        info = _Tpu7xInfo()
+        self.assertTrue(_dense(96, HIDDEN, INTER, _SLOTS, info))
+        self.assertFalse(_dense(97, HIDDEN, INTER, _SLOTS, info))
+        # Wide experts: the dense ring (one buffer more) does not fit VMEM, so
+        # the gathered-row kernel runs although T is small.
+        self.assertTrue(_dense(8, 8192, 128, _SLOTS, info))
+        self.assertFalse(_dense(64, 8192, 256, _SLOTS, info))
 
     def test_few_experts_many_tokens_prefers_gmm(self):
         from sglang_tpu.moe.pallas.moe_ring import prefers_ring
@@ -244,6 +255,10 @@ class TestMoeRing(CustomTestCase):
             (32, 4, 12, {}),  # few experts: every count class, multi-tile experts
             (24, 5, 40, dict(tile_rows=(4, 16), slots=3, w1_chunks=4, w2_chunks=2)),
             (16, 6, 40, dict(tile_rows=(8,), slots=2)),
+            # The largest dense call, then the gathered-row kernel with every
+            # option changed (up to 96 tokens the dense kernel runs).
+            (96, 7, EXPERTS, {}),
+            (160, 8, 40, dict(tile_rows=(4, 16), slots=3, w1_chunks=4, w2_chunks=2)),
         ):
             with self.subTest(tokens=tokens, pool=pool, **kw):
                 x, ids, _ = self.batch(tokens, seed, pool)
@@ -270,6 +285,22 @@ class TestMoeRing(CustomTestCase):
         x, ids, wts = self.batch(16, 21)
         out = self.ring(x, jnp.full_like(ids, -1), wts)
         np.testing.assert_array_equal(np.asarray(out, np.float32), 0)
+
+    def test_rows_without_pairs_stay_zero(self):
+        """A row with no valid pair is exactly 0 even where x is inf or nan
+        (the dense kernel runs every row through every hit expert), and the
+        other rows do not change."""
+        for tokens in (16, 128):  # dense kernel, gathered-row kernel
+            with self.subTest(tokens=tokens):
+                x, ids, wts = self.batch(tokens, 51)
+                dead = jnp.zeros((tokens,), bool).at[jnp.array([2, 5, 9])].set(True)
+                ids = jnp.where(dead[:, None], -1, ids)
+                ids = ids.at[9, 0].set(EXPERTS)  # out of range counts as padding
+                bad = x.at[2].set(jnp.inf).at[5].set(jnp.nan).at[9, :7].set(-jnp.inf)
+                got = np.asarray(self.ring(bad, ids, wts), np.float32)
+                want = np.asarray(self.ring(x, ids, wts), np.float32)
+                np.testing.assert_array_equal(got[np.asarray(dead)], 0)
+                np.testing.assert_array_equal(got, want)
 
     def test_dispatch(self):
         from sglang_tpu.moe.pallas.fused_moe_op import _fused_moe_jax
