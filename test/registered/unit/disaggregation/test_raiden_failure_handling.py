@@ -563,6 +563,81 @@ class TestReceiverFailurePaths(unittest.TestCase):
         send_abort.assert_not_called()
 
 
+class TestPrefillCompleteClear(unittest.TestCase):
+    """Under the prefill_complete allocation policy, clear() sends the prefill
+    ABORT for a room whose status is not Success."""
+
+    ADDR = "10.0.0.1:8998"
+
+    def _pair(self, recv_done):
+        """A decode receiver whose ABORT lands on a prefill still serving the
+        room (its sender has not concluded yet)."""
+        mgr = _decode_manager_stub(
+            is_recv_done=lambda room: recv_done,
+            defer_decode_allocation=True,
+            deferred_bootstrap=None,
+            _status_lock=threading.Lock(),
+            clear_room=lambda room: None,
+            required_prefill_response_num_table={},
+            prefill_response_tracker={},
+            addr_to_rooms_tracker={self.ADDR: {ROOM}},
+        )
+        # CommonKVManager's sticky-Failed transitions, not the stub's overwrite.
+        del mgr.update_status
+        mgr.request_status[ROOM] = KVPoll.Transferring
+        recv = _receiver(mgr)
+        recv.bootstrap_addr = self.ADDR
+        prefill = _prefill_manager()
+        _populate_send_state(prefill, ROOM)
+        aborts = []
+
+        def send_abort(*_args, **_kwargs):
+            aborts.append(ROOM)
+            prefill._dispatch(_abort_frame(ROOM))
+
+        patcher = patch.object(
+            RaidenKVReceiver, "_send_abort_notification", side_effect=send_abort
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return recv, prefill, aborts
+
+    def test_served_room_does_not_abort_the_prefill(self):
+        """A room whose KV the decode received and uses must not fail or
+        tombstone the room on its prefill."""
+        recv, prefill, aborts = self._pair(recv_done=True)
+
+        self.assertEqual(recv.poll(), KVPoll.Success)
+        recv.clear()
+
+        self.assertEqual(aborts, [])
+        self.assertNotIn(ROOM, prefill.failure_records)
+        self.assertFalse(prefill.is_aborted(ROOM))
+        self.assertEqual(prefill.check_status(ROOM), KVPoll.Transferring)
+
+    def test_room_cleared_before_its_kv_landed_aborts_the_prefill(self):
+        recv, prefill, aborts = self._pair(recv_done=False)
+
+        self.assertEqual(recv.poll(), KVPoll.Transferring)
+        recv.clear()
+
+        self.assertEqual(aborts, [ROOM])
+        self.assertTrue(prefill.is_aborted(ROOM))
+
+    def test_peer_failure_after_a_local_success_aborts_the_prefill_once(self):
+        """A rank's local Success can race another rank's failure; the group
+        failure must still turn the room Failed and abort the prefill."""
+        recv, prefill, aborts = self._pair(recv_done=True)
+
+        self.assertEqual(recv.poll(), KVPoll.Success)
+        recv.quiesce_group_failure()
+        self.assertEqual(recv.kv_mgr.check_status(ROOM), KVPoll.Failed)
+        recv.clear()
+
+        self.assertEqual(aborts, [ROOM])
+        self.assertTrue(prefill.is_aborted(ROOM))
+
+
 class TestSenderBootstrapTimeout(unittest.TestCase):
     def _sender(self, has_decode_request, bootstrap_timeout, age):
         mgr = SimpleNamespace(

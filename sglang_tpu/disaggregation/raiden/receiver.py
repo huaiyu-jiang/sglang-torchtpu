@@ -1736,6 +1736,9 @@ class RaidenKVReceiver(CommonKVReceiver):
             # notify.
             return self._conclude_failed(notify=False)
         if self.kv_mgr.is_recv_done(self.bootstrap_room):
+            # CommonKVReceiver._clear sends ABORT under prefill_complete unless
+            # the room's status is Success; a later Failed still overrides it.
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Success)
             self.conclude_state = KVPoll.Success
             return KVPoll.Success
         if self._check_waiting_timeout() is not None:
