@@ -32,11 +32,11 @@ Routing needs no XLA ops: the kernel lists the hit experts itself from the
 top-k ids in SMEM, after starting the copies of token 0's first experts
 (which are hit for sure).
 
-The dense pass's vector work grows with T, so above _DENSE_MAX_TOKENS tokens
-(or when its deeper ring does not fit VMEM) moe_ring runs the gathered-row
-kernel instead: XLA groups the (token, expert) pairs by expert (`_route`) and
-the kernel runs each expert only on its own rows, gathered into row tiles of
-8, 16 or 32.
+The dense pass's vector work grows with T x H, so where the cost model puts it
+above gathering (_prefers_dense), above _DENSE_MAX_TOKENS tokens, or when its
+deeper ring does not fit VMEM, moe_ring runs the gathered-row kernel instead:
+XLA groups the (token, expert) pairs by expert (`_route`) and the kernel runs
+each expert only on its own rows, gathered into row tiles of 8, 16 or 32.
 
 Each (token, expert) output is bit-identical to gmm_v2's: the same input
 quantization (per row, per 512 columns), bf16 partial sums and clamped SiLU.
@@ -70,12 +70,18 @@ _SLOTS = 4
 # DMAs per expert's w1 / w2 (split along their leading weight dim).
 _W1_CHUNKS = 2
 _W2_CHUNKS = 1
-# Up to this many tokens the kernel runs every hit expert on all T rows (the
-# dense kernel); above it the vector work of the dense pass, which grows with T,
-# costs more than gathering each expert's rows (the gathered-row kernel). Timed
-# crossover on tpu7x (E 288, H 4096, n 256, top-8): dense 1.12x at T = 96,
-# 0.88x at T = 128.
+# The dense kernel (every hit expert on all T rows) is only considered up to
+# this many tokens: the range its cost model was read and timed in. Below it
+# _prefers_dense decides by shape. On tpu7x at E 288, H 4096, n 256, top-8 the
+# dense kernel timed 1.12x at T = 96 and 0.88x at T = 128.
 _DENSE_MAX_TOKENS = 96
+# _prefers_dense takes the dense kernel up to this multiple of the gathered-row
+# kernel's cycles. The model assumes uniform routing, the worst case for the
+# dense kernel: skewed or repeated routing leaves fewer hit experts with more
+# rows each, which only the gathered-row kernel pays for. Timed at the shape
+# above, T = 96: 1.04x with Zipf-skewed experts, 1.12x when the rows of a
+# speculative verify share experts too; the model's uniform ratio is 0.99x.
+_DENSE_UNIFORM_SLACK = 1.05
 # Row-tile sizes of the gathered-row kernel. It runs one expert on a fixed-size
 # batch of rows (a "row tile"): it gathers the rows routed to that expert into a
 # small buffer and runs both matmuls on it. The buffer shape must be static, so
@@ -166,44 +172,30 @@ def _fits(need: int, info: pltpu.TpuInfo) -> bool:
     return int(need * VMEM_HEADROOM) <= int(info.vmem_capacity_bytes * VMEM_FRACTION)
 
 
-def _dense(tokens: int, hidden: int, n: int, slots: int, info: pltpu.TpuInfo) -> bool:
-    """Whether moe_ring runs the dense kernel: up to _DENSE_MAX_TOKENS tokens,
-    if its VMEM plan fits (its ring holds one expert more than the gathered-row
-    kernel's, which wide experts may not leave room for)."""
-    return tokens <= _DENSE_MAX_TOKENS and _fits(
-        _dense_vmem_need(tokens, hidden, n, slots, info), info
+def _dense(
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden: int,
+    n: int,
+    slots: int,
+    info: pltpu.TpuInfo,
+    global_num_experts: int | None = None,
+) -> bool:
+    """Whether moe_ring runs the dense kernel for these shapes: at most
+    _DENSE_MAX_TOKENS tokens, its VMEM plan fits (its ring holds one expert more
+    than the gathered-row kernel's, which wide experts may not leave room for)
+    and the cost model does not put it above the gathered-row kernel."""
+    return (
+        tokens <= _DENSE_MAX_TOKENS
+        and _fits(_dense_vmem_need(tokens, hidden, n, slots, info), info)
+        and _prefers_dense(tokens, topk, num_experts, hidden, n, global_num_experts)
     )
 
 
-def _vmem_need(
-    tokens: int,
-    hidden: int,
-    n: int,
-    slots: int,
-    tile_rows: tuple[int, ...],
-    info: pltpu.TpuInfo,
-) -> int:
-    """VMEM bytes of every buffer the kernel moe_ring runs for these shapes
-    holds (see _dense)."""
-    if _dense(tokens, hidden, n, slots, info):
-        return _dense_vmem_need(tokens, hidden, n, slots, info)
-    return _rows_vmem_need(tokens, hidden, n, slots, tile_rows, info)
-
-
-def _vmem_limit(
-    tokens: int,
-    hidden: int,
-    n: int,
-    slots: int,
-    tile_rows: tuple[int, ...],
-    info: pltpu.TpuInfo,
-) -> int | None:
-    """The kernel's VMEM limit in bytes, by moe_tp_decode's rule: VMEM_HEADROOM
-    times the planned bytes, or None when that passes VMEM_FRACTION of the
-    capacity."""
-    need = _vmem_need(tokens, hidden, n, slots, tile_rows, info)
-    if not _fits(need, info):
-        return None
+def _vmem_limit(need: int, info: pltpu.TpuInfo) -> int:
+    """The VMEM limit in bytes of a kernel that plans `need` bytes, by
+    moe_tp_decode's rule: VMEM_HEADROOM times the plan."""
     return min(int(need * VMEM_HEADROOM), info.vmem_capacity_bytes)
 
 
@@ -224,7 +216,9 @@ def fit_moe_ring(
     # n <= _Q_BLOCK; wider experts would not match gmm_v2.
     if hidden % _Q_BLOCK or n % info.num_lanes or n > _Q_BLOCK or tokens < 1:
         return False
-    return _vmem_limit(tokens, hidden, n, slots, tile_rows, info) is not None
+    # The gathered-row kernel is the fallback for every shape and the smaller
+    # plan: where it does not fit, neither does the dense kernel.
+    return _fits(_rows_vmem_need(tokens, hidden, n, slots, tile_rows, info), info)
 
 
 def _route(
@@ -432,7 +426,9 @@ def _dense_kernel(
     Every hit expert runs on all T rows (an fp8 row tile of the MXU holds 32
     rows, so this costs little more than a gathered tile); each row's output
     is weighted by its routing weight to that expert, 0 for rows not routed to
-    it. So nothing is gathered or scattered and no pair list is built.
+    it. So nothing is gathered or scattered and no pair list is built. An expert
+    that is inf or nan on a row not routed to it would still reach that row
+    (0 * nan): finite weights and scales with the clamped SiLU rule it out.
 
     Ring order: token 0's first slots - 1 distinct experts (hit for sure: their
     copies start before anything else), then the other hit experts by id.
@@ -800,6 +796,7 @@ def moe_ring(
     w1_chunks: int = _W1_CHUNKS,
     w2_chunks: int = _W2_CHUNKS,
     tile_rows: tuple[int, ...] = _TILE_ROWS,
+    global_num_experts: int | None = None,
 ) -> jax.Array:
     """The routed-expert output of one MoE call: sum over each token's k experts
     of weight * expert(x).
@@ -818,6 +815,8 @@ def moe_ring(
       w2_chunks: DMAs per expert's w2 (split along n).
       tile_rows: row-tile sizes of the gathered-row kernel (see _dense and
         _TILE_ROWS).
+      global_num_experts: experts across all EP ranks, for the choice between
+        the two kernels (_dense). None means all of them are local.
 
     Returns:
       [T, H], x's dtype.
@@ -833,12 +832,17 @@ def moe_ring(
     s2 = w2_scale.astype(jnp.float32)
     nq = hidden // _Q_BLOCK
     lanes = info.num_lanes
-    limit = _vmem_limit(tokens, hidden, n, slots, tile_rows, info)
-    assert limit is not None, "moe_ring does not fit VMEM; check fit_moe_ring first"
+    dense = _dense(tokens, k, num_experts, hidden, n, slots, info, global_num_experts)
+    if dense:
+        need = _dense_vmem_need(tokens, hidden, n, slots, info)
+    else:
+        need = _rows_vmem_need(tokens, hidden, n, slots, tile_rows, info)
+    assert _fits(need, info), "moe_ring does not fit VMEM; check fit_moe_ring first"
+    limit = _vmem_limit(need, info)
     nsem = w1_chunks + w2_chunks + 2
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    if not _dense(tokens, hidden, n, slots, info):
+    if not dense:
         counts, offsets, tok, wt, active, ends = _route(
             topk_ids, topk_weights, num_experts, tuple(tile_rows)
         )
@@ -916,11 +920,13 @@ def moe_ring(
 
 
 # Cost model: TensorCore cycles of one call on tpu7x, for this kernel
-# (_ring_cycles) and for the gmm_v2 path it replaces (_gmm_cycles). Only their
-# difference matters (prefers_ring). The numbers are not fitted to timings; each
-# is explained where it is used. PR #2468's description links the write-up of
-# how they were read and how to re-derive them, which is needed after changing
-# _kernel, _route, _TILE_ROWS or _SLOTS, or when gmm_v2 or the compiler changes.
+# (_dense_cycles, _rows_cycles) and for the gmm_v2 path it replaces
+# (_gmm_cycles). Only their differences matter (_prefers_dense, prefers_ring).
+# The numbers are read from compiled schedules; only the stalls of moe_ring's
+# row passes are fitted to timings. Each is explained where it is used. PR #2468's
+# description links the write-up of how they were read and how to re-derive
+# them, which is needed after changing _dense_kernel, _rows_kernel, _route,
+# _TILE_ROWS or _SLOTS, or when gmm_v2 or the compiler changes.
 
 # The model counts work in the blocks the hardware moves:
 #   VMEM tile: 4096 bytes ([8, 128] f32 or int32, [16, 128] bf16, [32, 128] fp8).
@@ -976,27 +982,75 @@ def _expected_experts_with_rows(
     ]
 
 
-def _ring_cycles(
+def _output_cycles(tokens: int, hidden: int) -> float:
+    """moe_ring's epilogue: 171 cycles plus 0.72 per VMEM tile of x to cast the
+    [tokens, hidden] output to bf16, which XLA then copies to HBM."""
+    return (
+        171
+        + 0.72 * _vmem_tiles(2 * tokens * hidden)
+        + _VMEM_TO_HBM_LATENCY
+        + 2 * tokens * hidden / _HBM_BYTES_PER_CYCLE
+    )
+
+
+def _dense_cycles(
+    experts_with_rows: Sequence[float], tokens: int, hidden: int, n: int
+) -> float:
+    """Cycles of one dense-kernel call in which experts_with_rows[c] experts
+    have c rows each; only how many experts are hit matters.
+
+    Args:
+      experts_with_rows: see _expected_experts_with_rows.
+      tokens: T, at most _DENSE_MAX_TOKENS.
+      hidden: H, model width.
+      n: expert width on this rank.
+    """
+    experts_hit = sum(experts_with_rows[1:])
+    weight_bytes = 3 * hidden * n  # one expert: w1 [H, 2n] + w2 [n, H], fp8
+    copy = weight_bytes / _HBM_BYTES_PER_CYCLE
+    # Before the kernel XLA copies the ids into SMEM (one 128-word row per
+    # token) and the ids, weights and x into VMEM, the copies overlapping.
+    inputs = _HBM_TO_SMEM_LATENCY + 4 * tokens * 128 / _SMEM_BYTES_PER_CYCLE
+    # One pass of the loop (gate/up of one expert next to down of the previous
+    # one). Its schedule, read from the LLO of the compiled kernel at 45 shapes
+    # (T 2 to 96, hidden 2048 to 8192, width 128 to 512), is 145 cycles, plus
+    # 0.70 per VMEM tile of the expert's weights (their MXU pushes), plus 2.07
+    # per f32 vreg of the down output (8 rows x 128 columns), within 14%. The
+    # gate/up epilogue hides under the rest at every width. Timed, a pass
+    # takes 388 cycles more (it issues and waits for the copies) and 1.07 times
+    # that (stalls the schedule does not show).
+    down_vregs = pl.cdiv(tokens, 8) * (hidden // _ROW_BLOCK_COLUMNS)
+    run = 388 + 1.07 * (145 + 0.70 * _vmem_tiles(weight_bytes) + 2.07 * down_vregs)
+    # The copies stream back to back from the kernel's start (token 0's
+    # experts' copies start before the routing scan, which they hide), an
+    # expert costs the longer of its copy and its pass, and the last expert's
+    # pass follows its copy.
+    last = min(1.0, experts_hit) * (_HBM_TO_VMEM_LATENCY + run)
+    return inputs + experts_hit * max(run, copy) + last + _output_cycles(tokens, hidden)
+
+
+def _rows_cycles(
     experts_with_rows: Sequence[float],
     tokens: int,
     topk: int,
     num_experts: int,
     hidden: int,
     n: int,
+    pass_stalls: float = 1.0,
 ) -> float:
-    """Cycles of one moe_ring call in which experts_with_rows[c] experts have c
-    rows each: the dense kernel's (when _dense picks it), else the gathered-row
-    kernel's.
+    """Cycles of one gathered-row call (_route's XLA ops included) in which
+    experts_with_rows[c] experts have c rows each.
 
-    The gathered-row kernel's cycle counts below were read from the compiled
-    kernel (the dense one's the same way, see there): its schedule (the
-    LLO dump) has one bundle of instructions per cycle, so the cycles of one
-    pass of a loop are its bundles. They were read for 7 weight shapes (96 to
-    288 experts, hidden 2048 to 8192, width 128 to 512), 2 to 256 tokens and
-    top-k 8 and 16, and each "cycles per block" is the least-squares slope over
-    those kernels. It is not a whole number because one cycle issues several
-    instructions (up to 3 vector loads, 2 stores, 4 ALU and 2 MXU operations):
-    the 256 row blocks of an 8-row tile at hidden 4096 take 204 cycles.
+    The kernel's cycle counts below were read from the compiled kernel: its
+    schedule (the LLO dump) has one bundle of instructions per cycle, so the
+    cycles of one pass of a loop are its bundles. They were read for 7 weight
+    shapes (96 to 288 experts, hidden 2048 to 8192, width 128 to 512), 2 to 256
+    tokens and top-k 8 and 16, and each "cycles per block" is the least-squares
+    slope over those kernels. It is not a whole number because one cycle issues
+    several instructions (up to 3 vector loads, 2 stores, 4 ALU and 2 MXU
+    operations): the 256 row blocks of an 8-row tile at hidden 4096 take 204
+    cycles. pass_stalls scales the passes of the loop over experts, for stalls
+    the schedule does not show.
     """
     pairs = tokens * topk
     x_tiles = _vmem_tiles(2 * tokens * hidden)  # x, bf16 [T, H]
@@ -1005,40 +1059,6 @@ def _ring_cycles(
     row_blocks = hidden // _ROW_BLOCK_COLUMNS  # in one row of x
     copy = weight_bytes / _HBM_BYTES_PER_CYCLE
     experts_hit = sum(experts_with_rows[1:])
-    output = (  # the kernel casts the output, then XLA copies it to HBM
-        171
-        + 0.72 * x_tiles
-        + _VMEM_TO_HBM_LATENCY
-        + 2 * tokens * hidden / _HBM_BYTES_PER_CYCLE
-    )
-    if _dense(tokens, hidden, n, _SLOTS, _Tpu7xInfo()):
-        # The dense kernel. Before it XLA copies the ids into SMEM (one
-        # 128-word row per token) and the ids, weights and x into VMEM, the
-        # copies overlapping. One pass of its loop (gate/up of one expert next
-        # to down of the previous one) was read from the LLO of the compiled
-        # kernel at 18 shapes (T 2 to 96, hidden 2048 to 8192, width 128 to
-        # 512) and fitted, within 15%: 439 cycles (the copy issue and wait
-        # included), plus 0.51 per VMEM tile of the expert's weights (their
-        # MXU pushes), plus 1.06 per f32 vreg of the dense epilogues, which per
-        # 8 rows are H / 512 x 2n / 128 for gate/up and H / 128 for down.
-        # Timed, a pass takes 1.25 times that (stalls the schedule does not
-        # show; 128 experts, H 2048, n 256, T 64, top-16, the one timed shape
-        # where the passes and not the copies set the time).
-        # The copies stream back to back from the kernel's start (token 0's
-        # experts' copies start before the routing scan, which they hide),
-        # an expert costs the longer of its copy and its pass, and the last
-        # expert's pass follows its copy. Checked against timed kernels
-        # (GLM-5.3-Flash shapes, 8 layers per call, production-like routing):
-        # T = 8 / 16 / 32 / 64 / 72 model 45 / 41 / 65 / 105 / 113 us at
-        # 2 GHz, kernel 45 / 41 / 65 / 105 / 114 us.
-        inputs = _HBM_TO_SMEM_LATENCY + 4 * tokens * 128 / _SMEM_BYTES_PER_CYCLE
-        epilogue_vregs = (hidden // _Q_BLOCK) * (2 * n // 128) + hidden // 128
-        run = 1.25 * (
-            439 + 0.51 * weight_tiles + 1.06 * pl.cdiv(tokens, 8) * epilogue_vregs
-        )
-        last = min(1.0, experts_hit) * (_HBM_TO_VMEM_LATENCY + run)
-        return inputs + experts_hit * max(run, copy) + last + output
-
     # XLA before the kernel. _route and the op calls around it: 4003 cycles,
     # plus 10.2 per VMEM tile of the experts x experts compare that orders the
     # hit experts, plus 5.76 per tile of the pairs x pairs compares that order
@@ -1090,9 +1110,28 @@ def _ring_cycles(
         run -= (tiles * rows - rows_routed) * row_add
         if rows == _TILE_ROWS[-1]:
             run += tile_loop
-        experts += count * max(run, copy)
-    # Kernel epilogue (output above): 171 cycles plus 0.72 per tile of x.
+        experts += count * max(pass_stalls * run, copy)
+    output = _output_cycles(tokens, hidden)
     return max(route, scales) + smem + prologue + first_copy + experts + output
+
+
+def _prefers_dense(
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden: int,
+    n: int,
+    global_num_experts: int | None = None,
+) -> bool:
+    """Whether the dense kernel's modelled cycles are at most
+    _DENSE_UNIFORM_SLACK times the gathered-row kernel's, uniform routing."""
+    ewr = _expected_experts_with_rows(tokens, topk, num_experts, global_num_experts)
+    # The dense passes are modelled with their timed stalls, so the gathered-row
+    # ones are too: 1.1 times their schedule, from calls of 64 to 256 tokens
+    # that they, not the weight copies, bound. prefers_ring leaves it out, as
+    # its gmm_v2 cycles are plain schedule counts.
+    rows = _rows_cycles(ewr, tokens, topk, num_experts, hidden, n, pass_stalls=1.1)
+    return _dense_cycles(ewr, tokens, hidden, n) <= _DENSE_UNIFORM_SLACK * rows
 
 
 def _gmm_cycles(
@@ -1109,7 +1148,7 @@ def _gmm_cycles(
     gmm_v2 runs two kernels (gate/up, then down). Each scans all the local
     experts' groups, then runs one step per (expert, row tile) over this rank's
     owned rows. The cycle counts were read from their compiled schedules the
-    same way as in _ring_cycles.
+    same way as in _rows_cycles.
     """
     total_experts = global_num_experts or num_experts
     pairs = tokens * topk
@@ -1187,15 +1226,21 @@ def ring_cost_cycles(
     n: int,
     global_num_experts: int | None = None,
 ) -> float:
-    """Modelled cycles of one moe_ring call under uniform routing."""
-    return _ring_cycles(
-        _expected_experts_with_rows(tokens, topk, num_experts, global_num_experts),
+    """Modelled cycles of one moe_ring call under uniform routing, for the
+    kernel _dense picks on tpu7x."""
+    ewr = _expected_experts_with_rows(tokens, topk, num_experts, global_num_experts)
+    if _dense(
         tokens,
         topk,
         num_experts,
         hidden,
         n,
-    )
+        _SLOTS,
+        _Tpu7xInfo(),
+        global_num_experts,
+    ):
+        return _dense_cycles(ewr, tokens, hidden, n)
+    return _rows_cycles(ewr, tokens, topk, num_experts, hidden, n)
 
 
 def gmm_cost_cycles(
@@ -1298,4 +1343,5 @@ def maybe_moe_ring(
         w2,
         w2_scale,
         clamp_limit,
+        global_num_experts=total_experts,
     )
