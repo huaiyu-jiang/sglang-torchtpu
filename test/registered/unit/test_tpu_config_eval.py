@@ -457,5 +457,38 @@ class TestQwen38MtpPDRecipe(unittest.TestCase):
         self.assertEqual(argv[flag + 1], "none")
 
 
+class TestGlm53FlashPDRecipes(unittest.TestCase):
+    def test_only_the_direct_tp8_layout_recomputes_retracted_requests(self):
+        """The GLM-5.3-Flash P/D recipes build on one another, so a value set for one
+        reaches the next: a pool-transfer layout must not start recomputing
+        retracted requests because pd.py does."""
+        import argparse
+
+        from benchmark.tpu.recipe.configs.glm_5_3_flash import pd, pd_pp8_tp8
+        from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental import agentx_1m_pd
+        from sglang.srt.server_args import ServerArgs
+
+        decodes = {
+            "pd": (pd.DECODE_CONFIG, "rebootstrap"),
+            "decode dp": (pd.roles(decode_dp=True)[1], "none"),
+            "both dp": (pd.roles(prefill_dp=True, decode_dp=True)[1], "none"),
+            "pd_pp8_tp8": (pd_pp8_tp8.DECODE_CONFIG, "none"),
+            **{
+                f"agentx {point}": (agentx_1m_pd.get_config(point)["decode"], "none")
+                for point in agentx_1m_pd.POINTS
+            },
+        }
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for name, (config, backend) in decodes.items():
+            with self.subTest(recipe=name):
+                args = parser.parse_args(
+                    config_eval.server_args_to_cli(
+                        {"model_path": "dummy", **config["server_args"]}
+                    )
+                )
+                self.assertEqual(args.disaggregation_decode_retraction_backup, backend)
+
+
 if __name__ == "__main__":
     unittest.main()

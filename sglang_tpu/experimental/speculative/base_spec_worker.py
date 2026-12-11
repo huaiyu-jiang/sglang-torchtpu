@@ -580,8 +580,9 @@ class TpuSpecWorker(BaseSpecWorker):
                 raise NotImplementedError(
                     f"TpuSpecWorker cannot back up draft KV pools {unsupported} "
                     "to CPU on decode retraction; pass "
-                    "--disaggregation-decode-retraction-backup none to abort "
-                    "retracted requests instead."
+                    "--disaggregation-decode-retraction-backup rebootstrap to "
+                    "have the prefill recompute retracted requests, or none to "
+                    "abort them."
                 )
         return pools
 

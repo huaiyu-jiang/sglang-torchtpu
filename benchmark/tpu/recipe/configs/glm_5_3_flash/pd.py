@@ -63,7 +63,8 @@ def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
         )
     prefill, decode = pd_singlehost_role_configs(_SERVER)
     # The split MLA pools (target and draft) and the KDA state pool have no host
-    # copy, so decode retraction cannot back a request up; it aborts it instead.
+    # copy, so decode retraction cannot back a request up: it aborts it, unless
+    # the layout opts into a recompute on the prefill (DECODE_CONFIG below).
     decode["server_args"]["disaggregation_decode_retraction_backup"] = "none"
     for role, attn_dp in ((prefill, prefill_dp), (decode, decode_dp)):
         if attn_dp:
@@ -76,3 +77,8 @@ def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
 
 
 PREFILL_CONFIG, DECODE_CONFIG = roles()
+# A retracted request resumes through the prefill instead of ending in a 503.
+# Only a decode that runs more than one request retracts. Set for this layout
+# alone: a recompute reuses the request's bootstrap room, which no pool transfer
+# (pd_pp8_tp8.py, mixed attention DP) has been tested with.
+DECODE_CONFIG["server_args"]["disaggregation_decode_retraction_backup"] = "rebootstrap"

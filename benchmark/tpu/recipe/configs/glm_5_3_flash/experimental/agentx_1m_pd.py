@@ -174,6 +174,10 @@ def get_config(point: str) -> dict:
             "tpu_compile_bs": list(decode_buckets),
             "max_mamba_cache_size": DECODE_MAMBA_SLOTS,
             "scheduler_recv_interval": 8,
+            # Not pd.py's "rebootstrap": one recompute can be a 1M-token prefill on
+            # the prefill engine every decode shares, over a pool transfer that has
+            # not been tested with a reused bootstrap room.
+            "disaggregation_decode_retraction_backup": "none",
         }
     )
     # The decode KV pool fills the rest of HBM.
