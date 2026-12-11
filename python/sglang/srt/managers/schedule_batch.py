@@ -913,6 +913,8 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
+            # The payload names no adapter, so its KV would be the base model's.
+            and self.lora_id is None
         )
 
     @property
